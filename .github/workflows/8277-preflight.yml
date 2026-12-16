@@ -1,0 +1,128 @@
+name: Dependency-Track 8277 preflight
+
+on:
+  push:
+    branches: [ci/8277-preflight]
+
+permissions:
+  contents: read
+
+env:
+  SNAPSHOT: 581eca40e7f7878a60bbfdc808b6f8cbd0431bb2
+  BASELINE: 14cd717f3e609269f69b56b859ce5b6082012624
+
+jobs:
+  validation:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, java-lint, distribution-and-images]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SNAPSHOT }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source and baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "$SNAPSHOT"
+          test "$(git rev-parse HEAD^)" = "$BASELINE"
+          git diff --name-only "$BASELINE" HEAD
+          docker version
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Execute full test suite
+        if: matrix.check == 'tests'
+        env:
+          TESTCONTAINERS_REUSE_ENABLE: 'true'
+        run: make test
+      - name: Verify the regression and summarize test results
+        if: matrix.check == 'tests'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          reports = list(Path('.').glob('**/target/surefire-reports/TEST-*.xml'))
+          suites = [ElementTree.parse(path).getroot() for path in reports]
+          counts = {key: sum(int(suite.attrib.get(key, 0)) for suite in suites)
+                    for key in ('tests', 'failures', 'errors', 'skipped')}
+          print(counts)
+          matches = [case for suite in suites for case in suite.findall('testcase')
+                     if case.get('classname', '').endswith('.NotificationRuleResourceTest')
+                     and case.get('name') == 'shouldCreateNotificationRuleWithAllOptionalFields']
+          assert len(matches) == 1
+          assert all(matches[0].find(status) is None for status in ('failure', 'error', 'skipped'))
+          PY
+          test -s coverage-report/target/site/jacoco-aggregate/jacoco.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && matrix.check == 'tests'
+        with:
+          name: test-and-coverage-reports
+          path: |
+            **/target/surefire-reports/TEST-*.xml
+            **/target/failsafe-reports/TEST-*.xml
+            coverage-report/target/site/jacoco-aggregate/jacoco.xml
+          retention-days: 5
+      - name: Lint Java
+        if: matrix.check == 'java-lint'
+        run: make lint-java
+      - name: Install pinned CycloneDX CLI and build distribution
+        if: matrix.check == 'distribution-and-images'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          wget -O "$RUNNER_TEMP/bin/cyclonedx" https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.24.2/cyclonedx-linux-x64
+          echo "ef0d3b31d176e02bc594f83e19cfcea053c6bc5b197351f71696e189390f851d $RUNNER_TEMP/bin/cyclonedx" | sha256sum -c
+          chmod +x "$RUNNER_TEMP/bin/cyclonedx"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          mvn -B -Pquick,dist -Dservices.bom.merge.skip=false package
+          test -s apiserver/target/dependency-track-apiserver-dist.tar.gz
+          test -s apiserver/target/bom.json
+      - if: matrix.check == 'distribution-and-images'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+      - if: matrix.check == 'distribution-and-images'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Validate both container builds
+        if: matrix.check == 'distribution-and-images'
+        run: |
+          for context in apiserver support/v4-migrator; do
+            docker buildx build --platform linux/amd64,linux/arm64 \
+              --build-arg APP_VERSION=5-snapshot --build-arg "COMMIT_SHA=$SNAPSHOT" \
+              -f "$context/src/main/docker/Dockerfile" "$context"
+          done
+  codeql:
+    name: CodeQL Java analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SNAPSHOT }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source and baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "$SNAPSHOT"
+          test "$(git rev-parse HEAD^)" = "$BASELINE"
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          languages: java-kotlin
+          build-mode: none
+          config: |
+            paths-ignore:
+              - '**/src/test/**'
+              - 'e2e/**'
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          upload: never
+          output: codeql-results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: codeql-results
+          path: codeql-results/
+          if-no-files-found: error
+          retention-days: 5
